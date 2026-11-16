@@ -71,23 +71,19 @@ async def get_risk_factor_info(
 ):
     user_liked = func.bool_or(case((Like.user_id == user_id, True), else_=False))
 
+    stmt = (
+        select(RiskFactor, func.count(Like.id), user_liked)
+        .outerjoin_from(RiskFactor, Like, RiskFactor.id == Like.risk_factor_id)
+        .where(RiskFactor.publication_status == PublicationStatus.PUBLISHED)
+        .group_by(RiskFactor.id)
+    )
     if next_video and risk_factor_id is not None:
-        stmt = (
-            select(RiskFactor, func.count(Like.id), user_liked)
-            .outerjoin_from(RiskFactor, Like, RiskFactor.id == Like.risk_factor_id)
-            .where(RiskFactor.publication_status == PublicationStatus.PUBLISHED)
-            .group_by(RiskFactor.id)
-            .order_by(case((RiskFactor.id > risk_factor_id, 0), else_=1), RiskFactor.id.asc())
-            .limit(1)
-        )
+        stmt = stmt.order_by(case((RiskFactor.id > risk_factor_id, 0), else_=1), RiskFactor.id.asc())
     else:
-        stmt = (
-            select(RiskFactor, func.count(Like.id), user_liked)
-            .outerjoin_from(RiskFactor, Like, RiskFactor.id == Like.risk_factor_id)
-            .where(RiskFactor.publication_status == PublicationStatus.PUBLISHED)
-            .group_by(RiskFactor.id)
-            .limit(1)
-        )
+        if risk_factor_id is not None:
+            stmt = stmt.where(RiskFactor.id == risk_factor_id)
+        stmt = stmt.order_by(RiskFactor.id.asc())
+    stmt = stmt.limit(1)
 
     res = await session.execute(stmt)
     res = res.one_or_none()
@@ -145,8 +141,8 @@ async def create_draft_factor(
     risk_factor.name = name
     risk_factor.creator_id = user_id
 
-    session.add(risk_factor)
-    await session.flush()
+    # Reserve the ID before INSERT: media URLs are NOT NULL in PostgreSQL.
+    risk_factor.id = await session.scalar(select(func.nextval(func.pg_get_serial_sequence("risk_factors", "id"))))  # type: ignore
 
     image_name, video_name = (
         generate_filename(risk_factor.id, Pathlib(image.filename).suffix),
@@ -154,6 +150,7 @@ async def create_draft_factor(
     )
     risk_factor.image_url = generate_file_url(image_name)
     risk_factor.video_url = generate_file_url(video_name)
+    session.add(risk_factor)
 
     try:
         image_content, video_content = await gather(*[image.read(), video.read()])

@@ -52,9 +52,6 @@ async def login_user(
 
 @user_router.post("/users/logout", status_code=status.HTTP_204_NO_CONTENT)
 async def logout_user(redis: Annotated[Redis, Depends(get_redis_client)], session_id: Annotated[str, Cookie()], response: Response):
-    user_id = await redis.get(session_id)
-
-    if user_id:
-        await redis.delete(session_id)
+    await redis.delete(f"session:{session_id}")
 
     response.delete_cookie(key="session_id")
