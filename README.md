@@ -63,11 +63,11 @@
 
 #### `POST /api/users/login` — вход
 
-Заглушка. Пока не реализовано.
+После проверки имени и пароля сервер создаёт сессию в Redis и устанавливает cookie `session_id`.
 
 #### `POST /api/users/logout` — выход
 
-Заглушка. Пока не реализовано.
+Удаляет сессию из Redis и cookie `session_id`.
 
 ---
 
@@ -82,29 +82,11 @@
 | :--- | :--- | :--- | :--- |
 | `risk_factor_weight` | float | Нет | Фильтр: показать факторы с весом **больше** указанного |
 
-**Ответ `200`:**
-```json
-[
-  {
-    "risk_factor": {
-      "id": 1,
-      "name": "Предыдущие переломы",
-      "description": "...",
-      "weight": 1.5,
-      "prevalence": 12,
-      "category": "Бинарный",
-      "publication_status": "published",
-      "creator_id": 1,
-      "created_at": "2026-09-20T19:28:40Z",
-      "formated_at": "2026-09-20T19:30:00Z",
-      "image_url": "http://localhost:9000/frax-bucket/1.jpg",
-      "video_url": "http://localhost:9000/frax-bucket/1.mp4"
-    },
-    "likes": 3,
-    "is_creator": true
-  }
-]
-```
+| `page` | int | Нет | Номер страницы с единицы |
+
+С параметром `page` ответ содержит массив `items` и флаг `has_more`. Без него возвращается массив первой страницы.
+Каждый элемент содержит поля фактора, `likes` и `is_creator`. Размер страницы задаёт `CATALOG_PAGE_SIZE`.
+Сортировка по весу и ID задаёт однозначный порядок даже у факторов с одинаковым весом.
 
 #### `DELETE /api/factors/{risk_factor_id}` — логическое удаление
 
@@ -132,20 +114,9 @@
 | `risk_factor_id` | int | Нет | Текущий фактор (для поиска следующего) |
 | `next` | bool | Нет | Если `true` — вернуть следующий после `risk_factor_id` |
 
-**Логика выбора:**
-- Без параметров — первый опубликованный.
-- С `next=true&risk_factor_id=N` — следующий после N, с «закольцовыванием» на первый.
-
-**Ответ `200`:**
-```json
-{
-  "risk_factor": { ... },
-  "likes": 3,
-  "is_liked": true
-}
-```
-
-Где `is_liked` — поставил ли **текущий пользователь** лайк этому фактору
+Без параметров метод возвращает текущую карточку сессии. Прямая ссылка открывает указанный опубликованный фактор.
+При `next=true` клиент передаёт ID просмотренной карточки. После последней карточки сервер заменяет набор.
+Ответ содержит поля фактора, число лайков `likes` и состояние лайка пользователя `is_liked`.
 
 #### `GET /api/factors/draft` — получить черновик
 
@@ -214,3 +185,110 @@
 | :--- | :--- |
 | `204` | Лайк поставлен/убран |
 | `409` | Попытка поставить дважды или убрать несуществующий |
+
+## Индексы в БД
+
+### Задачи
+
+Ограничить выдачу каталога на сервере, измерить влияние индекса при фильтрации и хранить порядок просмотра в Redis для каждой сессии.
+
+### Подготовка
+
+При первом запуске скопируйте `.env.example` в `.env` и задайте учётные данные PostgreSQL и MinIO.
+Для существующей установки дополните локальный `.env` переменными из примера. Из каталога backend выполните следующие команды.
+
+```bash
+docker compose up -d postgres redis file_storage
+venv/bin/alembic upgrade head
+venv/bin/python index_demo.py seed
+venv/bin/python main.py
+```
+
+Команда `seed` добавляет `DEMO_COUNT` опубликованных факторов в выбранную БД, по умолчанию 100 001.
+Повторный запуск пропускает загрузку, если найден автор с префиксом `frax-index-demo-`.
+Демо-карточки используют файлы `/default.png` и `/default.mp4` из React-приложения.
+
+### Схема данных
+
+```mermaid
+erDiagram
+    USERS ||--o{ RISK_FACTORS : creates
+    USERS ||--o{ LIKES : adds
+    RISK_FACTORS ||--o{ LIKES : receives
+    RISK_FACTORS {
+        int id PK
+        int creator_id FK
+        string publication_status
+        float weight
+    }
+    LIKES {
+        int id PK
+        int risk_factor_id FK
+        int user_id FK
+    }
+    USERS {
+        int id PK
+    }
+```
+
+Индекс `ix_factors_status_weight_id` покрывает равенство по статусу, диапазон веса и порядок по весу и ID.
+Индекс `ix_likes_factor_user` помогает считать лайки фактора и искать лайк конкретного пользователя.
+API читает на одну строку больше размера страницы, чтобы определить наличие следующей страницы без подсчёта всего каталога.
+
+### Сравнение планов
+
+В этой установке отдельная база `frax_index_demo` уже подготовлена. На новой установке сначала создайте пустую базу с именем из `DEMO_DB`.
+Выполняйте команды в отдельном терминале. Они меняют выбор базы только внутри скобок.
+
+```bash
+(
+  export DB_NAME=frax_index_demo
+  venv/bin/alembic upgrade head &&
+  venv/bin/python index_demo.py seed &&
+  venv/bin/python index_demo.py benchmark
+)
+```
+
+Скрипт выполняет `EXPLAIN (ANALYZE, BUFFERS)` с порогом 1,9. Во втором плане индекс каталога удалён внутри транзакции.
+При откате индекс восстанавливается. Сравните тип сканирования и строки `Execution Time`. Во время замера таблица блокируется для других запросов.
+
+### Лента
+
+```mermaid
+sequenceDiagram
+    participant UI as React
+    participant API as FastAPI
+    participant R as Redis
+    participant DB as PostgreSQL
+    UI->>API: GET /api/factors/reels при загрузке
+    API->>R: Прочитать позицию и набор сессии
+    alt Набор отсутствует или завершён
+        API->>DB: Выбрать 100 случайных опубликованных ID
+        API->>R: Сохранить ZSET и сбросить позицию
+    end
+    API->>DB: Получить карточку и лайки
+    API-->>UI: Карточка и cookie feed_id
+    UI->>API: GET reels с ID и next=true
+    API->>R: Перейти к следующей позиции
+    API->>DB: Получить опубликованный фактор
+    API-->>UI: Следующая карточка
+```
+
+Откройте сайт, найдите cookie `feed_id` в браузере и подставьте ключ из первой команды в остальные.
+Для гостя префикс ключа равен `feed:guest:`, для пользователя после `feed:` указан ID пользователя.
+В примере используется Redis DB 0 из локального `.env`.
+
+```bash
+docker compose exec redis redis-cli -n 0 --scan --pattern 'feed:*'
+docker compose exec redis redis-cli -n 0 ZCARD 'feed:guest:UUID'
+docker compose exec redis redis-cli -n 0 ZRANGE 'feed:guest:UUID' 0 -1 WITHSCORES
+docker compose exec redis redis-cli -n 0 GET 'feed:guest:UUID:position'
+```
+
+Счёт каждого элемента ZSET задаёт номер от 1 до 100, позиция отсчитывается от нуля.
+Если публикаций меньше `FEED_SIZE`, сервер берёт все доступные без повторов. Время хранения задаёт `FEED_TTL` в секундах.
+
+### Заключение
+
+Для первой страницы при весе больше 1,9 на 100 001 демо-факторе локальный замер дал 0,263 мс с индексом и 21,269 мс без него.
+PostgreSQL перешёл от последовательного чтения к поиску по индексу. Время зависит от состояния кеша и нагрузки.

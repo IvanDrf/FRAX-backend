@@ -5,6 +5,7 @@ from uvicorn import run
 
 from api.risk_factors import risk_factor_router
 from api.users import user_router
+from core.config import settings
 from db.minio import minio_client
 from db.redis import redis_client
 
@@ -22,4 +23,4 @@ app.include_router(user_router)
 
 
 if __name__ == "__main__":
-    run(app, host="localhost", port=8080)
+    run(app, host=settings.APP_HOST, port=settings.APP_PORT)

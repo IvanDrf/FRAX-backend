@@ -1,3 +1,4 @@
+from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +18,18 @@ class Settings(BaseSettings):
     REDIS_PORT: int
     REDIS_DB: int
 
+    CATALOG_PAGE_SIZE: PositiveInt
+    FEED_SIZE: PositiveInt
+    FEED_TTL: PositiveInt
+    FEED_LOCK_TIMEOUT: PositiveInt
+    DEMO_COUNT: PositiveInt
+    DEMO_DB: str
+
+    APP_HOST: str
+    APP_PORT: PositiveInt
+    SESSION_EXP: PositiveInt
+    BUCKET_NAME: str
+
     @property
     def DATABASE_URL(self) -> str:
         return f"postgresql+asyncpg://{self.DB_USER}:{self.DB_PASSWORD}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
@@ -28,4 +41,4 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
-settings = Settings()  # type: ignore
+settings = Settings()

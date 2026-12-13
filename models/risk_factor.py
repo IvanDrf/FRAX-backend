@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
-from sqlalchemy import TIMESTAMP, Float, ForeignKey, Integer, String
+from sqlalchemy import TIMESTAMP, Float, ForeignKey, Index, Integer, String
 from sqlalchemy.dialects.postgresql import ENUM as PostgreSQLEnum
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -16,6 +16,7 @@ class PublicationStatus(Enum):
 
 class RiskFactor(Base):
     __tablename__ = "risk_factors"
+    __table_args__ = (Index("ix_factors_status_weight_id", "publication_status", "weight", "id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(100), nullable=False)

@@ -6,6 +6,7 @@ from redis.asyncio import Redis
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.config import settings
 from db.redis import get_redis_client
 from db.session import get_db
 from models.user import User
@@ -27,7 +28,7 @@ async def register_user(session: Annotated[AsyncSession, Depends(get_db)], user:
     await session.commit()
 
 
-SESSION_EXP = 15 * 60
+SESSION_EXP = settings.SESSION_EXP
 
 
 @user_router.post("/users/login", status_code=status.HTTP_204_NO_CONTENT)

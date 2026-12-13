@@ -4,15 +4,18 @@ from io import BytesIO
 from pathlib import Path as Pathlib
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Path, Query, UploadFile, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Path, Query, Request, Response, UploadFile, status
 from miniopy_async.api import Minio
 from miniopy_async.error import MinioException
+from redis.asyncio import Redis
 from sqlalchemy import and_, case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.feed import feed_factor
 from api.middleware import auth_middleware, strict_auth_middleware
 from core.config import settings
 from db.minio import get_minio_client
+from db.redis import get_redis_client
 from db.session import get_db
 from models import Like, RiskFactor
 from models.risk_factor import PublicationStatus
@@ -25,29 +28,28 @@ async def get_risk_factors(
     session: Annotated[AsyncSession, Depends(get_db)],
     user_id: Annotated[int | None, Depends(auth_middleware)],
     risk_factor_weight: float | None = None,
+    page: Annotated[int | None, Query(ge=1, le=2147483647)] = None,
 ):
-    stmt = (
-        select(RiskFactor, func.count(Like.id))
-        .outerjoin_from(RiskFactor, Like, RiskFactor.id == Like.risk_factor_id)
-        .where(RiskFactor.publication_status == PublicationStatus.PUBLISHED)
-    )
+    size = settings.CATALOG_PAGE_SIZE
+    likes = select(func.count()).select_from(Like).where(Like.risk_factor_id == RiskFactor.id).scalar_subquery()
+    stmt = select(RiskFactor, likes).where(RiskFactor.publication_status == PublicationStatus.PUBLISHED)
 
     if risk_factor_weight is not None:
         stmt = stmt.where(RiskFactor.weight > risk_factor_weight)
 
-    stmt = stmt.group_by(RiskFactor.id)
-
-    res = await session.execute(stmt)
+    stmt = stmt.order_by(RiskFactor.weight, RiskFactor.id).offset(((page or 1) - 1) * size).limit(size + 1)
+    rows = (await session.execute(stmt)).all()
     result = []
 
-    for row in res:
-        risk_factor = row[0]
-        risk_factor.likes = row[1]
-        risk_factor.is_creator = (row[0].creator_id == user_id) if user_id is not None else False
+    for factor, count in rows[:size]:
+        factor.likes = count
+        factor.is_creator = factor.creator_id == user_id
+        result.append(factor)
 
-        result.append(risk_factor)
+    if page is None:
+        return result
 
-    return result
+    return {"items": result, "has_more": len(rows) > size}
 
 
 @risk_factor_router.delete("/factors/{risk_factor_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -64,11 +66,16 @@ async def delete_risk_factor(
 
 @risk_factor_router.get("/factors/reels")
 async def get_risk_factor_info(
+    request: Request,
+    response: Response,
+    redis: Annotated[Redis, Depends(get_redis_client)],
     session: Annotated[AsyncSession, Depends(get_db)],
     user_id: Annotated[int | None, Depends(auth_middleware)],
     risk_factor_id: int | None = None,
     next_video: Annotated[bool, Query(alias="next")] = False,
 ):
+    factor_id = await feed_factor(session, redis, request, response, user_id, risk_factor_id, next_video)
+
     user_liked = func.bool_or(case((Like.user_id == user_id, True), else_=False))
 
     stmt = (
@@ -77,13 +84,7 @@ async def get_risk_factor_info(
         .where(RiskFactor.publication_status == PublicationStatus.PUBLISHED)
         .group_by(RiskFactor.id)
     )
-    if next_video and risk_factor_id is not None:
-        stmt = stmt.order_by(case((RiskFactor.id > risk_factor_id, 0), else_=1), RiskFactor.id.asc())
-    else:
-        if risk_factor_id is not None:
-            stmt = stmt.where(RiskFactor.id == risk_factor_id)
-        stmt = stmt.order_by(RiskFactor.id.asc())
-    stmt = stmt.limit(1)
+    stmt = stmt.where(RiskFactor.id == factor_id)
 
     res = await session.execute(stmt)
     res = res.one_or_none()
@@ -110,7 +111,7 @@ async def get_draft_factor(session: Annotated[AsyncSession, Depends(get_db)], us
     return risk_factor
 
 
-BUCKET_NAME = "frax-bucket"
+BUCKET_NAME = settings.BUCKET_NAME
 
 
 @risk_factor_router.post("/factors/draft", status_code=status.HTTP_201_CREATED)
@@ -141,7 +142,6 @@ async def create_draft_factor(
     risk_factor.name = name
     risk_factor.creator_id = user_id
 
-    # Reserve the ID before INSERT: media URLs are NOT NULL in PostgreSQL.
     risk_factor.id = await session.scalar(select(func.nextval(func.pg_get_serial_sequence("risk_factors", "id"))))  # type: ignore
 
     image_name, video_name = (
