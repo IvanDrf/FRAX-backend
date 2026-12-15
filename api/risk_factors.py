@@ -20,6 +20,8 @@ from db.session import get_db
 from models import Like, RiskFactor
 from models.risk_factor import PublicationStatus
 
+MAX_PAGE = 2_000_000
+
 risk_factor_router = APIRouter(prefix="/api", tags=["frax"])
 
 
@@ -28,7 +30,7 @@ async def get_risk_factors(
     session: Annotated[AsyncSession, Depends(get_db)],
     user_id: Annotated[int | None, Depends(auth_middleware)],
     risk_factor_weight: float | None = None,
-    page: Annotated[int | None, Query(ge=1, le=2147483647)] = None,
+    page: Annotated[int | None, Query(ge=1, le=MAX_PAGE)] = None,
 ):
     size = settings.CATALOG_PAGE_SIZE
     likes = select(func.count()).select_from(Like).where(Like.risk_factor_id == RiskFactor.id).scalar_subquery()
